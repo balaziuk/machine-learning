@@ -13,13 +13,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-# ----------------------------------------------------------------------------
-# 0. Налаштування середовища
-# ----------------------------------------------------------------------------
-MEAN, STD = 0.1307, 0.3081          # стандартна нормалізація MNIST
-X_MAX = (1 - MEAN) / STD            # найбільше значення пікселя після нормалізації
-RESULTS_DIR = "results_full"        # папка кешу (ноутбук змінює її залежно від QUICK)
-DEADLINE = None                     # службове: час (unix), після якого не стартуємо нових запусків
+MEAN, STD = 0.1307, 0.3081
+X_MAX = (1 - MEAN) / STD
+RESULTS_DIR = "results_full"
+DEADLINE = None
 
 
 class TimeUp(Exception):
@@ -32,9 +29,6 @@ def set_seed(seed):
     np.random.seed(seed)
 
 
-# ----------------------------------------------------------------------------
-# 1. Дані MNIST
-# ----------------------------------------------------------------------------
 _MIRROR = "https://raw.githubusercontent.com/golbin/TensorFlow-MNIST/master/mnist/data/"
 _FILES = ["train-images-idx3-ubyte", "train-labels-idx1-ubyte",
           "t10k-images-idx3-ubyte", "t10k-labels-idx1-ubyte"]
@@ -79,9 +73,6 @@ def get_mnist(root="data"):
     return (xtr - MEAN) / STD, ytr, (xte - MEAN) / STD, yte, source
 
 
-# ----------------------------------------------------------------------------
-# 2. Кеш результатів
-# ----------------------------------------------------------------------------
 def cached(name, fn, **cfg):
     """
     Рахує fn(**cfg) один раз і зберігає результат у JSON.
@@ -103,9 +94,6 @@ def cached(name, fn, **cfg):
     return out
 
 
-# ----------------------------------------------------------------------------
-# 3. Forward-Forward
-# ----------------------------------------------------------------------------
 def embed_label(x, y):
     """Вбудовує мітку: перші 10 пікселів обнуляються, піксель №y дорівнює максимуму (one-hot)."""
     x = x.clone()
@@ -131,8 +119,6 @@ class FFLayer(nn.Module):
         self.opt = torch.optim.Adam(self.parameters(), lr=lr)
 
     def forward(self, x):
-        # нормалізація довжини вектора: наступний шар не бачить goodness попереднього,
-        # а отримує лише «напрямок» вектора активацій
         x = x / (x.norm(dim=1, keepdim=True) + 1e-4)
         return F.relu(self.lin(x))
 
@@ -149,9 +135,8 @@ class FFLayer(nn.Module):
         h_pos, h_neg = self.forward(x_pos), self.forward(x_neg)
         loss = self.local_loss(self.goodness(h_pos), self.goodness(h_neg))
         self.opt.zero_grad()
-        loss.backward()      # градієнт обчислюється лише всередині цього шару
+        loss.backward()
         self.opt.step()
-        # detach: наступний шар отримує числа, але не «прив'язаний» графом до цього шару
         return h_pos.detach(), h_neg.detach(), loss.item()
 
 
@@ -159,7 +144,6 @@ class FFNet(nn.Module):
     def __init__(self, dims, theta=10.0, lr=0.01, skip_first=True, neg_mode="random"):
         super().__init__()
         self.layers = nn.ModuleList([FFLayer(dims[i], dims[i + 1], theta, lr) for i in range(len(dims) - 1)])
-        # як у Хінтона, перший шар не враховуємо в передбаченні (якщо шарів більше за один)
         self.skip_first = skip_first and len(self.layers) > 1
         self.neg_mode = neg_mode
 
@@ -182,11 +166,11 @@ class FFNet(nn.Module):
 
     def make_negative_labels(self, x, y):
         """Спосіб генерації негативних даних (мітки, які НЕ збігаються з правильною)."""
-        if self.neg_mode == "random":      # випадкова неправильна мітка
+        if self.neg_mode == "random":
             return (y + torch.randint(1, 10, y.shape)) % 10
-        if self.neg_mode == "next":        # завжди «наступна» мітка (y+1)
+        if self.neg_mode == "next":
             return (y + 1) % 10
-        if self.neg_mode == "hard":        # неправильна мітка, яку мережа зараз вважає найкращою
+        if self.neg_mode == "hard":
             s = self.scores(x)
             s[torch.arange(len(y)), y] = -float("inf")
             return s.argmax(1)
@@ -195,7 +179,7 @@ class FFNet(nn.Module):
     def train_batch(self, x, y):
         y_neg = self.make_negative_labels(x, y)
         h_pos, h_neg = embed_label(x, y), embed_label(x, y_neg)
-        for l in self.layers:                       # кожен шар вчиться окремо
+        for l in self.layers:
             h_pos, h_neg, _ = l.train_step(h_pos, h_neg)
 
 
@@ -212,7 +196,7 @@ def train_ff(data, dims, theta=10.0, lr=0.01, epochs=10, bs=500, seed=0, neg_mod
     """
     set_seed(seed)
     xtr, ytr, xev, yev = data
-    if shuffle_labels:                       # контрольний експеримент: мітки перемішані
+    if shuffle_labels:
         ytr = ytr[torch.randperm(len(ytr))]
     net = FFNet(list(dims), theta, lr, skip_first, neg_mode)
     hist, times, t_train = [], [], 0.0
@@ -234,9 +218,6 @@ def train_ff(data, dims, theta=10.0, lr=0.01, epochs=10, bs=500, seed=0, neg_mod
     return dict(hist=hist, times=times, final=hist[-1], train_time=t_train, n_params=n_params)
 
 
-# ----------------------------------------------------------------------------
-# 4. Backpropagation (така сама архітектура + лінійна голова на 10 класів)
-# ----------------------------------------------------------------------------
 def make_bp(dims):
     layers = []
     for i in range(len(dims) - 1):
@@ -284,12 +265,9 @@ def load_bp(dims, path):
     return net
 
 
-# ----------------------------------------------------------------------------
-# 5. Статистика за seed і допоміжні функції для таблиць
-# ----------------------------------------------------------------------------
 def mean_std(vals):
     a = np.array(vals, dtype=float)
-    return float(a.mean()), float(a.std(ddof=0))   # std без поправки (ddof=0), для простоти
+    return float(a.mean()), float(a.std(ddof=0))
 
 
 def epochs_to_reach(hist, target):
@@ -305,9 +283,6 @@ def time_to_reach(hist, times, target):
     return None if e is None else times[e - 1]
 
 
-# ----------------------------------------------------------------------------
-# 6. Вимірювання пам'яті
-# ----------------------------------------------------------------------------
 def _saved_bytes(fn):
     """
     Виконує fn() і підраховує, скільки байтів autograd зберіг «для зворотного проходу».
@@ -353,9 +328,6 @@ def memory_ff(dims, bs):
     return max(per_layer), sum(per_layer)
 
 
-# ----------------------------------------------------------------------------
-# 7. Представлення шарів
-# ----------------------------------------------------------------------------
 @torch.no_grad()
 def features_ff(net, x):
     """Активації кожного шару FF при нейтральній мітці (без витоку справжньої мітки)."""
@@ -391,9 +363,6 @@ def linear_probe(ftr, ytr, fte, yte, lam=1.0):
     return (b @ w).argmax(1).eq(yte).float().mean().item()
 
 
-# ----------------------------------------------------------------------------
-# 8. Перевірки коректності (виводять результат, а також повертають True/False)
-# ----------------------------------------------------------------------------
 def check_label_embedding(x, y):
     """Перевірка: у перших 10 пікселях рівно один «увімкнений» (піксель №y), решта зображення не змінена."""
     e = embed_label(x, y)
@@ -415,7 +384,6 @@ def check_manual_gradient(seed=0):
     hp, hn = layer(xp), layer(xn)
     loss = layer.local_loss(layer.goodness(hp), layer.goodness(hn))
     loss.backward()
-    # вручну
     with torch.no_grad():
         n = lambda x: x / (x.norm(dim=1, keepdim=True) + 1e-4)
         gp, gn = hp.pow(2).sum(1), hn.pow(2).sum(1)
@@ -437,10 +405,10 @@ def check_locality(seed=0):
     w1_before = net.layers[0].lin.weight.clone()
     w2_before = net.layers[1].lin.weight.clone()
     hp, hn = embed_label(x, y), embed_label(x, (y + 1) % 10)
-    hp, hn, _ = net.layers[0].train_step(hp, hn)             # крок лише шару 1
+    hp, hn, _ = net.layers[0].train_step(hp, hn)
     w2_same_after_layer1 = torch.equal(net.layers[1].lin.weight, w2_before)
     w1_mid = net.layers[0].lin.weight.clone()
-    net.layers[1].train_step(hp, hn)                          # крок лише шару 2
+    net.layers[1].train_step(hp, hn)
     w1_same_after_layer2 = torch.equal(net.layers[0].lin.weight, w1_mid)
     w1_changed_by_layer1 = not torch.equal(w1_before, w1_mid)
     no_grad_leak = (hp.requires_grad is False) and (hn.requires_grad is False)
@@ -462,9 +430,6 @@ def goodness_stats(net, x, y):
     return rows
 
 
-# ----------------------------------------------------------------------------
-# 9. Зручні обгортки: запуск із кешем, форматування таблиць, метрики представлень
-# ----------------------------------------------------------------------------
 class Runner:
     """Запускає навчання FF/BP з кешем. Зберігає дані та «типові» гіперпараметри, щоб у ноутбуці були короткі виклики."""
 
